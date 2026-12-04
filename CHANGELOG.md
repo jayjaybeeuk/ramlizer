@@ -1,3 +1,10 @@
+## [1.4.2](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.1...v1.4.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* handle RAML URI parameters, per-spec type scoping, and request edge cases ([24efbce](https://github.com/jayjaybeeuk/ramlizer/commit/24efbce072fa6de49b828773dabadf95107a2050))
+
 ## [1.4.1](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.0...v1.4.1) (2026-11-14)
 
 
