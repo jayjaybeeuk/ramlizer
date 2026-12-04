@@ -124,7 +124,9 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
 
         let response: any;
         let servedExample = "generated";
-        const examples = extractExamples(body, knownTypes);
+        const specTypes = specs.get(specId)?.types;
+        const effectiveTypes = specTypes ? { ...knownTypes, ...specTypes } : knownTypes;
+        const examples = extractExamples(body, effectiveTypes);
 
         if (examples.length > 0) {
           const plannedExampleName = plannedMethodExampleNames[key];
@@ -135,7 +137,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
         } else if (types.length === 0) {
           servedExample = "none";
         } else {
-          response = generateMockResponse(body, knownTypes);
+          response = generateMockResponse(body, effectiveTypes);
         }
 
         res.statusCode = Number(plannedMethodResponseCode) || 200;
@@ -598,6 +600,19 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       app.use(morgan("combined"));
     }
     app.use(bodyParser.json());
+    app.use((err: any, _req: any, res: any, next: any) => {
+      if (
+        err &&
+        (err.type === "entity.parse.failed" ||
+          (err instanceof SyntaxError && (err as { status?: number }).status === 400))
+      ) {
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "Invalid JSON request body." }));
+        return;
+      }
+      next(err);
+    });
 
     const ui = registerAdminRoutes(app, {
       basePath: `/${endpointName}`,

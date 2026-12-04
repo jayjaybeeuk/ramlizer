@@ -85,16 +85,18 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     const key = operationKey(method || "", route || "");
     const response: ScenarioConfigResponse = { route };
 
-    if (nextResponseCode) {
-      response.nextResponseCode = nextResponseCode;
+    if (nextResponseCode !== undefined && nextResponseCode !== null && nextResponseCode !== "") {
+      const codeStr = String(nextResponseCode);
+      response.nextResponseCode = codeStr;
       response.oldResponseCode = ctx.plannedMethodResponseCodes[key] || "none";
-      ctx.plannedMethodResponseCodes[key] = nextResponseCode;
+      ctx.plannedMethodResponseCodes[key] = codeStr;
     }
 
-    if (nextExampleName) {
-      response.nextExampleName = nextExampleName;
+    if (nextExampleName !== undefined && nextExampleName !== null && nextExampleName !== "") {
+      const exampleStr = String(nextExampleName);
+      response.nextExampleName = exampleStr;
       response.oldExampleName = ctx.plannedMethodExampleNames[key] || "none";
-      ctx.plannedMethodExampleNames[key] = nextExampleName;
+      ctx.plannedMethodExampleNames[key] = exampleStr;
     }
 
     sendJson(res, 200, response);
