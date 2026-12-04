@@ -1213,3 +1213,199 @@ describe("endpoint path normalization and edge cases", () => {
     assert.ok(Array.isArray(log));
   });
 });
+
+describe("URI parameters, type scoping, and error handling", () => {
+  let ramlizer: RamlizerInstance;
+  let server: http.Server;
+  let tmpDir: string;
+  const testPort = 8772;
+  const opts = (p: string, method = "GET") => ({
+    hostname: "localhost",
+    port: testPort,
+    path: p,
+    method
+  });
+
+  const firstSpec = `#%RAML 1.0
+title: Users API
+version: v1
+mediaType: application/json
+types:
+  SharedType:
+    type: object
+    properties:
+      fromFirst:
+        type: string
+        example: first-val
+/users:
+  /{id}:
+    uriParameters:
+      id:
+        type: string
+    get:
+      responses:
+        200:
+          body:
+            examples:
+              alice:
+                id: "1"
+                name: Alice
+              bob:
+                id: "2"
+                name: Bob
+        404:
+          body:
+            example:
+              error: not found
+/shared-first:
+  get:
+    responses:
+      200:
+        body:
+          type: SharedType
+`;
+
+  const secondSpec = `#%RAML 1.0
+title: Second API
+version: v1
+mediaType: application/json
+types:
+  SharedType:
+    type: object
+    properties:
+      fromSecond:
+        type: string
+        example: second-val
+/shared-second:
+  get:
+    responses:
+      200:
+        body:
+          type: SharedType
+`;
+
+  before(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ramlizer-edge-"));
+    await fs.writeFile(path.join(tmpDir, "a_users.raml"), firstSpec, "utf8");
+    await fs.writeFile(path.join(tmpDir, "b_second.raml"), secondSpec, "utf8");
+
+    ramlizer = createRamlizer({ silent: true });
+    ramlizer.startServer({ port: testPort, endpoint: "ramlizer" });
+    await ramlizer.loadFolder(tmpDir);
+    server = await ramlizer.listen(testPort);
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise<void>((resolve, reject) => {
+        server.close(err => (err ? reject(err) : resolve()));
+      });
+    }
+    if (tmpDir) {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("serves and switches scenarios on routes with RAML URI parameters", async () => {
+    const initial = await request(opts("/users/42"));
+    assert.strictEqual(initial.status, 200);
+    assert.deepStrictEqual(initial.data, { id: "1", name: "Alice" });
+
+    const sel = await request(opts("/ramlizer/api/select", "POST"), {
+      method: "get",
+      route: "/users/{id}",
+      code: "404"
+    });
+    assert.strictEqual(sel.status, 200);
+
+    const notFound = await request(opts("/users/42"));
+    assert.strictEqual(notFound.status, 404);
+    assert.deepStrictEqual(notFound.data, { error: "not found" });
+
+    await request(opts("/ramlizer/api/select", "POST"), {
+      method: "get",
+      route: "/users/{id}",
+      code: "200",
+      example: "bob"
+    });
+    const bob = await request(opts("/users/99"));
+    assert.strictEqual(bob.status, 200);
+    assert.deepStrictEqual(bob.data, { id: "2", name: "Bob" });
+  });
+
+  test("resolves each spec's own types when multiple specs declare the same type name", async () => {
+    const first = await request(opts("/shared-first"));
+    assert.strictEqual(first.status, 200);
+    assert.deepStrictEqual(first.data, { fromFirst: "first-val" });
+
+    const second = await request(opts("/shared-second"));
+    assert.strictEqual(second.status, 200);
+    assert.deepStrictEqual(second.data, { fromSecond: "second-val" });
+  });
+
+  test("coerces numeric nextResponseCode in legacy POST /ramlizer so state stays in sync", async () => {
+    const legacy = await request(opts("/ramlizer", "POST"), {
+      method: "get",
+      route: "/users/{id}",
+      nextResponseCode: 404
+    });
+    assert.strictEqual(legacy.status, 200);
+    assert.strictEqual(legacy.data.nextResponseCode, "404");
+
+    const state = await request(opts("/ramlizer/api/state"));
+    const op = state.data.operations.find(
+      (o: any) => o.route === "/users/{id}" && o.method === "get"
+    );
+    assert.strictEqual(op.selectedCode, "404");
+    assert.strictEqual(op.modified, true);
+  });
+
+  test("returns 400 JSON error on malformed JSON request body", async () => {
+    const res = await new Promise<HttpResponse>((resolve, reject) => {
+      const payload = "{not valid json";
+      const req = http.request(
+        {
+          hostname: "localhost",
+          port: testPort,
+          path: "/ramlizer/api/select",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload)
+          }
+        },
+        res => {
+          let raw = "";
+          res.on("data", chunk => (raw += chunk));
+          res.on("end", () => {
+            let parsed: any;
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = raw;
+            }
+            resolve({ status: res.statusCode, data: parsed, raw });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+
+    assert.strictEqual(res.status, 400);
+    assert.deepStrictEqual(res.data, { error: "Invalid JSON request body." });
+  });
+
+  test("generateMockResponse does not mutate its input body when parsing schemaContent", () => {
+    const body: any = {
+      schemaContent: JSON.stringify({
+        type: "object",
+        properties: { status: { type: "string" } }
+      })
+    };
+    const mock = generateMockResponse(body);
+    assert.deepStrictEqual(mock, { status: "" });
+    assert.strictEqual(body.properties, undefined);
+  });
+});

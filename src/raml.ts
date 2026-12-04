@@ -304,11 +304,12 @@ export function generateMockResponse(
   if (!body) return {};
 
   // If RAML 0.8 schemaContent is present without explicit properties
-  if (body.schemaContent && (!body.properties || Object.keys(body.properties).length === 0)) {
+  let properties = body.properties;
+  if (body.schemaContent && (!properties || Object.keys(properties).length === 0)) {
     try {
       const parsed = JSON.parse(body.schemaContent);
       if (parsed.properties && typeof parsed.properties === "object") {
-        body.properties = parsed.properties;
+        properties = parsed.properties;
       }
     } catch {}
   }
@@ -317,9 +318,9 @@ export function generateMockResponse(
   const isExplicitArray = isArray || typeName.toLowerCase() === "array";
 
   // If body has explicit properties
-  if (body.properties && Object.keys(body.properties).length > 0) {
+  if (properties && Object.keys(properties).length > 0) {
     const res: Record<string, any> = {};
-    for (const [k, v] of Object.entries(body.properties)) {
+    for (const [k, v] of Object.entries(properties)) {
       res[k] = mockValueFromProperty(v, typesMap);
     }
     return isExplicitArray ? [res] : res;
@@ -363,9 +364,15 @@ export function ramlResourcesToEndpoints(
   for (const resource of resList || []) {
     const fullPath = prefix + (resource.relativeUri || "");
     if (resource.methods && resource.methods.length > 0) {
+      // osprey-router expects an array of webapi-parser Parameter instances;
+      // raml-1-parser emits uriParameters as a plain object map, so only pass
+      // through entries that already implement the webapi-parser Parameter shape.
+      const parameters = Array.isArray(resource.uriParameters)
+        ? resource.uriParameters.filter((p: any) => typeof p?.name?.value === "function")
+        : [];
       endpoints.push({
         path: { value: () => fullPath },
-        parameters: resource.uriParameters || [],
+        parameters,
         operations: resource.methods.map((methodObj: any): EndpointOperation => {
           let currentMethod = (methodObj.method || "get").toLowerCase();
           const op: EndpointOperation = Object.create(methodObj);
