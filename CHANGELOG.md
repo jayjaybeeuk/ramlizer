@@ -1,3 +1,9 @@
+## [1.4.3](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.2...v1.4.3) (2026-12-27)
+
+### Bug Fixes
+
+* correct type resolution, route precedence, reload and request handling ([10f0272](https://github.com/jayjaybeeuk/ramlizer/commit/10f02720dcec907b08c4d9a951e502fcee2707f1))
+
 ## [1.4.2](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.1...v1.4.2) (2026-12-04)
 
 

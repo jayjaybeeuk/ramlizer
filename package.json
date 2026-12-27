@@ -1,6 +1,6 @@
 {
   "name": "ramlizerjs",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "A strategizer for RAML",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
