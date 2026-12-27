@@ -91,11 +91,21 @@ export interface ResolvedTypeDefinition {
   name: string;
   type?: any;
   items?: any;
+  enum?: any[];
+  default?: any;
   properties?: Record<string, any>;
   examples?: any[];
   example?: any;
   structuredExample?: any;
 }
+
+/** Example names with a special meaning, reported when no named example is being served. */
+export const EXAMPLE_PLACEHOLDER = {
+  /** The response has no explicit example to select. */
+  none: "none",
+  /** The payload was synthesised from the declared type. */
+  generated: "generated"
+} as const;
 
 /** A single named example (or synthesised payload) that a response can serve. */
 export interface CatalogueExample {

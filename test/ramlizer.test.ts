@@ -1409,3 +1409,181 @@ types:
     assert.strictEqual(body.properties, undefined);
   });
 });
+
+describe("type expressions and synthesised payloads", () => {
+  const typesMap = {
+    Email: { name: "Email", type: ["string"] },
+    Status: { name: "Status", type: ["string"], enum: ["open"] },
+    Cat: { name: "Cat", type: ["object"], properties: { meow: { name: "meow", type: ["integer"] } } },
+    Dog: { name: "Dog", type: ["object"], properties: { bark: { name: "bark", type: ["integer"] } } },
+    Pet: { name: "Pet", type: ["Cat | Dog"] },
+    File: { name: "File", type: ["object"], properties: { size: { name: "size", type: ["integer"] } } },
+    Loop: { name: "Loop", type: ["array"], items: ["Loop"] },
+    Node: {
+      name: "Node",
+      type: ["object"],
+      properties: {
+        id: { name: "id", type: ["integer"] },
+        children: { name: "children", type: ["array"], items: "Node" }
+      }
+    }
+  };
+
+  test("cleanTypeName handles grouped unions and nested arrays", () => {
+    assert.deepStrictEqual(cleanTypeName("(Cat | Dog)[]"), { typeName: "Cat", isArray: true });
+    assert.deepStrictEqual(cleanTypeName("(Cat | Dog)"), { typeName: "Cat", isArray: false });
+    assert.deepStrictEqual(cleanTypeName("Cat[] | Dog"), { typeName: "Cat", isArray: true });
+    assert.deepStrictEqual(cleanTypeName("Cat[][]"), { typeName: "Cat[]", isArray: true });
+  });
+
+  test("scalar, enum and union aliases resolve to their underlying type", () => {
+    const mock = generateMockResponse(
+      {
+        properties: {
+          email: { name: "email", type: ["Email"] },
+          status: { name: "status", type: ["Status"] },
+          pet: { name: "pet", type: ["Pet"] },
+          pets: { name: "pets", type: ["array"], items: "(Cat | Dog)" },
+          inline: {
+            name: "inline",
+            type: ["array"],
+            items: { type: ["object"], properties: { x: { name: "x", type: ["integer"] } } }
+          },
+          tags: { name: "tags", type: ["array"], items: "string" },
+          upload: { name: "upload", type: ["File"] },
+          nothing: { name: "nothing", type: ["nil"] }
+        }
+      },
+      typesMap
+    );
+    assert.deepStrictEqual(mock, {
+      email: "email",
+      status: "open",
+      pet: { meow: 0 },
+      pets: [{ meow: 0 }],
+      inline: [{ x: 0 }],
+      tags: [],
+      upload: { size: 0 },
+      nothing: null
+    });
+    assert.strictEqual(generateMockResponse({ type: ["Status"] }, typesMap), "open");
+    assert.deepStrictEqual(generateMockResponse({ type: ["Cat[][]"] }, typesMap), [[{ meow: 0 }]]);
+  });
+
+  test("a body that extends a type keeps the inherited properties", () => {
+    const body = { type: ["Cat"], properties: { extra: { name: "extra", type: ["integer"] } } };
+    assert.deepStrictEqual(generateMockResponse(body, typesMap), { meow: 0, extra: 0 });
+  });
+
+  test("self-referencing types terminate and keep the right shape", () => {
+    assert.deepStrictEqual(extractExamples({ type: ["Loop"] }, typesMap), []);
+    assert.ok(Array.isArray(generateMockResponse({ type: ["Loop"] }, typesMap)));
+
+    let node = generateMockResponse({ type: ["Node"] }, typesMap);
+    while (node) {
+      assert.strictEqual(node.id, 0);
+      assert.ok(Array.isArray(node.children));
+      node = node.children[0];
+    }
+  });
+
+  test("JSON schemas with a root array or nested object items are synthesised", () => {
+    const items = { type: "object", properties: { id: { type: ["integer", "null"] } } };
+    const list = { schemaContent: JSON.stringify({ type: "array", items }) };
+    assert.deepStrictEqual(generateMockResponse(list), [{ id: 0 }]);
+
+    const nested = { schemaContent: JSON.stringify({ properties: { kids: { type: "array", items } } }) };
+    assert.deepStrictEqual(generateMockResponse(nested), { kids: [{ id: 0 }] });
+    assert.deepStrictEqual(generateMockResponse({ schemaContent: "<xs:schema/>" }), {});
+  });
+
+  test("payloads with their own `value` or `name` field are not unwrapped twice", () => {
+    const money = { value: 5, currency: "GBP" };
+    const pair = { name: "k", value: "v" };
+    assert.deepStrictEqual(normalizeExampleValue(money), money);
+    assert.deepStrictEqual(normalizeExampleValue({ strict: true, value: money }), money);
+    assert.deepStrictEqual(
+      extractExamples({ example: pair, structuredExample: { name: null, structuredValue: pair } }),
+      [{ name: "default", value: pair }]
+    );
+    assert.deepStrictEqual(
+      extractExamples({ example: { name: "Alice", age: 3 } }),
+      [{ name: "default", value: { name: "Alice", age: 3 } }]
+    );
+  });
+});
+
+describe("loading, reloading and serving edge cases", () => {
+  let ramlizer: RamlizerInstance;
+  let server: http.Server;
+  let tmpDir: string;
+  let port: number;
+  const opts = (p: string, method = "GET") => ({ hostname: "localhost", port, path: p, method });
+  const spec = (route: string, who: string, method = "get") => `#%RAML 1.0
+title: ${who}
+mediaType: application/json
+${route}:
+  ${method}:
+    responses:
+      200:
+        body:
+          example:
+            who: ${who}
+`;
+
+  before(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ramlizer-load-"));
+    const [one, two] = [path.join(tmpDir, "one"), path.join(tmpDir, "two")];
+    await fs.mkdir(one);
+    await fs.mkdir(two);
+    // A directory with a .raml name cannot be read as a file and sorts before every other spec.
+    await fs.mkdir(path.join(one, "a_broken.raml"));
+    await fs.writeFile(path.join(one, "b_by_id.raml"), spec("/users/{id}", "byId"));
+    await fs.writeFile(path.join(one, "c_me.raml"), spec("/users/me", "me"));
+    await fs.writeFile(path.join(two, "upload.raml"), spec("/upload", "upload", "post"));
+
+    ramlizer = createRamlizer({ silent: true });
+    ramlizer.startServer({});
+    await ramlizer.loadFolder(one);
+    await ramlizer.loadFolder(two);
+    server = await ramlizer.listen(0);
+    port = (server.address() as { port: number }).port;
+  });
+
+  after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  test("a file that cannot be loaded is reported without stopping the others", async () => {
+    const { data } = await request(opts("/ramlizer/api/state"));
+    assert.ok(data.specs.find((s: any) => s.id === "a_broken.raml").error);
+    assert.strictEqual(data.specs.filter((s: any) => !s.error).length, 3);
+  });
+
+  test("literal routes win over templated ones, whatever the declaration order", async () => {
+    assert.deepStrictEqual((await request(opts("/users/me"))).data, { who: "me" });
+    assert.deepStrictEqual((await request(opts("/users/7"))).data, { who: "byId" });
+  });
+
+  test("accepts request bodies above body-parser's 100kb default", async () => {
+    const res = await request(opts("/upload", "POST"), { blob: "x".repeat(200_000) });
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.data, { who: "upload" });
+  });
+
+  test("reload keeps new files that share a name in different folders", async () => {
+    await fs.writeFile(path.join(tmpDir, "one", "new.raml"), spec("/new-one", "one"));
+    await fs.writeFile(path.join(tmpDir, "two", "new.raml"), spec("/new-two", "two"));
+    await ramlizer.reload();
+    assert.deepStrictEqual((await request(opts("/new-one"))).data, { who: "one" });
+    assert.deepStrictEqual((await request(opts("/new-two"))).data, { who: "two" });
+  });
+
+  test("the request log reports its newest id so clients can detect a restart", async () => {
+    await request(opts("/users/me"));
+    const { data } = await request(opts("/ramlizer/api/log?since=9999"));
+    assert.deepStrictEqual(data.entries, []);
+    assert.strictEqual(data.lastId, ramlizer.getRequestLog().at(-1)?.id);
+  });
+});

@@ -122,8 +122,18 @@
     return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
+  /** Escapes rather than strips, so `/a/b` and `/a_b` never end up sharing an element id. */
+  function domId(text) {
+    return String(text).replace(/[^a-zA-Z0-9-]/g, function (c) { return "_" + c.charCodeAt(0).toString(16) + "_"; });
+  }
+
   function opId(op) {
-    return "op-" + op.specId.replace(/[^a-zA-Z0-9_-]/g, "_") + "-" + op.key.replace(/[^a-zA-Z0-9_-]/g, "_");
+    return "op-" + domId(op.specId) + "-" + domId(op.key);
+  }
+
+  /** The content type whose payload is previewed: JSON when declared, otherwise the first. */
+  function previewType(response) {
+    return response.contentTypes.find(function (t) { return t.indexOf("json") >= 0; }) || response.contentTypes[0];
   }
 
   /** Every selectable (code, example) pair for an operation. */
@@ -244,7 +254,7 @@
 
   function renderSpecs() {
     var nodes = ui.data.specs.map(function (spec) {
-      var id = "spec-toggle-" + spec.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+      var id = "spec-toggle-" + domId(spec.id);
       var meta = [];
       if (spec.ramlVersion) meta.push(h("span", { class: "badge badge-accent", text: "RAML " + spec.ramlVersion }));
       if (spec.version) meta.push(h("span", { class: "badge", text: spec.version }));
@@ -287,7 +297,7 @@
                   class: "link-btn",
                   text: "Jump to endpoints",
                   onclick: function () {
-                    var target = document.getElementById("group-" + spec.id.replace(/[^a-zA-Z0-9_-]/g, "_"));
+                    var target = document.getElementById("group-" + domId(spec.id));
                     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
                   }
                 }))
@@ -335,7 +345,7 @@
     var shown = 0;
 
     ui.data.specs.forEach(function (spec) {
-      var groupId = "group-" + spec.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+      var groupId = "group-" + domId(spec.id);
       var ops = ui.data.operations.filter(function (o) { return o.specId === spec.id; });
       var visible = ops.filter(matchesFilters);
       var body;
@@ -410,7 +420,7 @@
       h("div", null,
         h("div", { class: "drawer-label" }, "Will respond with",
           current ? h("span", { class: statusClass(current.code), text: current.code }) : null,
-          current && current.response.contentTypes.length ? h("span", { class: "badge", text: current.response.contentTypes[0] }) : null,
+          current && current.response.contentTypes.length ? h("span", { class: "badge", text: previewType(current.response) }) : null,
           current && current.kind === "generated" ? h("span", { class: "badge", title: "No example in the RAML – synthesised from the declared type", text: "synthesised" }) : null
         ),
         h("pre", { class: "code", text: current ? pretty(current.value) : "(no matching response)" })
@@ -557,6 +567,14 @@
 
   function pollLog() {
     return api("/api/log?since=" + ui.logSince).then(function (res) {
+      if (typeof res.lastId === "number" && res.lastId < ui.logSince) {
+        // ramlizer restarted and its ids began again: start over instead of waiting to catch up.
+        ui.logSince = 0;
+        ui.logClearedAt = 0;
+        ui.logEntries = [];
+        renderLog();
+        return pollLog();
+      }
       var entries = res.entries || [];
       if (!entries.length) return;
       entries.forEach(function (e) {

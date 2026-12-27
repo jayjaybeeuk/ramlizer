@@ -69,7 +69,7 @@ export function createUiAssetServer(basePath: string, uiDir = resolveUiDir()): U
       let content = fs.readFileSync(path.join(uiDir, asset));
       if (asset === "index.html") {
         const safeBase = escapeHtmlAttr(basePath === "/" ? "" : basePath);
-        content = Buffer.from(content.toString("utf8").replace(BASE_PLACEHOLDER, safeBase), "utf8");
+        content = Buffer.from(content.toString("utf8").replace(BASE_PLACEHOLDER, () => safeBase), "utf8");
       }
       cache.set(asset, content);
       return content;

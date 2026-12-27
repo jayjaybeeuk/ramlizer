@@ -8,42 +8,41 @@ import type {
   ResolvedTypeDefinition
 } from "./types";
 
+/** Facets of a RAML 1.0 explicit example (`{ value, strict, ... }`), as opposed to payload fields. */
+const EXAMPLE_WRAPPER_KEYS = new Set([
+  "value",
+  "strict",
+  "name",
+  "displayName",
+  "description",
+  "annotations"
+]);
+
+/** JSON examples written as strings (common in RAML 0.8 and schema-based bodies) become objects. */
+function parseJsonText(value: any): any {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  const looksLikeJson =
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"));
+  if (!looksLikeJson) return value;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Unwraps a RAML example to the payload it describes. Only one wrapper is ever removed: the
+ * payload itself may legitimately contain a `value` or `structuredValue` field.
+ */
 export function normalizeExampleValue(ex: any): any {
-  if (ex === null || ex === undefined) return ex;
-
-  // RAML 1.0 structuredValue
-  if (typeof ex === "object" && "structuredValue" in ex) {
-    return normalizeExampleValue(ex.structuredValue);
+  if (ex === null || typeof ex !== "object") return parseJsonText(ex);
+  if ("structuredValue" in ex) return parseJsonText(ex.structuredValue);
+  if ("value" in ex && Object.keys(ex).every(key => EXAMPLE_WRAPPER_KEYS.has(key))) {
+    return parseJsonText(ex.value);
   }
-
-  // RAML 1.0 example object wrapper with value property
-  if (
-    typeof ex === "object" &&
-    "value" in ex &&
-    ("strict" in ex ||
-      "displayName" in ex ||
-      "description" in ex ||
-      "annotations" in ex ||
-      Object.keys(ex).length <= 4)
-  ) {
-    return normalizeExampleValue(ex.value);
-  }
-
-  // If example is a JSON-encoded string (common in RAML 0.8 / 1.0 schema examples)
-  if (typeof ex === "string") {
-    const trimmed = ex.trim();
-    if (
-      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-      (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    ) {
-      try {
-        return JSON.parse(trimmed);
-      } catch {
-        return ex;
-      }
-    }
-  }
-
   return ex;
 }
 
@@ -68,29 +67,35 @@ export function extractTypesMap(json: any): Record<string, any> {
   return map;
 }
 
+/** First member of a union, ignoring any `|` nested inside parentheses. */
+function firstUnionMember(expression: string): string {
+  let depth = 0;
+  for (let i = 0; i < expression.length; i++) {
+    const char = expression[i];
+    if (char === "(") depth++;
+    else if (char === ")") depth--;
+    else if (char === "|" && depth === 0) return expression.slice(0, i).trim();
+  }
+  return expression.trim();
+}
+
+/** `(Cat | Dog)` -> `Cat` */
+function unwrapGroup(expression: string): string {
+  const member = firstUnionMember(expression);
+  return member.startsWith("(") && member.endsWith(")")
+    ? unwrapGroup(member.slice(1, -1))
+    : member;
+}
+
+/** Reduces a type expression to one type name, taking the first variant of any union. */
 export function cleanTypeName(rawType: any): { typeName: string; isArray: boolean } {
-  if (!rawType) return { typeName: "", isArray: false };
-  let typeStr =
-    typeof rawType === "string"
-      ? rawType
-      : Array.isArray(rawType) && typeof rawType[0] === "string"
-        ? rawType[0]
-        : "";
-  if (!typeStr) return { typeName: "", isArray: false };
-  typeStr = typeStr.trim();
+  const expression = Array.isArray(rawType) ? rawType[0] : rawType;
+  if (typeof expression !== "string") return { typeName: "", isArray: false };
 
-  // Handle union types (take the first variant)
-  if (typeStr.includes("|")) {
-    typeStr = typeStr.split("|")[0].trim();
-  }
-
-  let isArray = false;
-  if (typeStr.endsWith("[]")) {
-    isArray = true;
-    typeStr = typeStr.slice(0, -2).trim();
-  }
-
-  return { typeName: typeStr, isArray };
+  const member = unwrapGroup(expression);
+  return member.endsWith("[]")
+    ? { typeName: unwrapGroup(member.slice(0, -2)), isArray: true }
+    : { typeName: member, isArray: false };
 }
 
 export function resolveTypeDefinition(
@@ -105,10 +110,22 @@ export function resolveTypeDefinition(
   if (!def || typeof def !== "object") return null;
 
   visited.add(typeName);
+  return resolveDefinition(typeName, def, typesMap, visited);
+}
+
+/** Merges the facets a definition inherits from its parent types. */
+function resolveDefinition(
+  name: string,
+  def: any,
+  typesMap: Record<string, any>,
+  visited = new Set<string>()
+): ResolvedTypeDefinition {
   const resolved: ResolvedTypeDefinition = {
-    name: typeName,
+    name,
     type: def.type,
     items: def.items,
+    enum: def.enum,
+    default: def.default,
     properties: {},
     examples: def.examples ? _.cloneDeep(def.examples) : undefined,
     example: def.example !== undefined ? def.example : undefined,
@@ -139,54 +156,113 @@ export function resolveTypeDefinition(
   return resolved;
 }
 
+/** Keeps recursive types finite. Following a type reference costs two levels, nesting costs one. */
+const MAX_MOCK_DEPTH = 7;
+
+const TEXT_TYPES = new Set([
+  "string",
+  "date-only",
+  "time-only",
+  "datetime-only",
+  "datetime",
+  "file"
+]);
+const SCALAR_TYPES = new Set([...TEXT_TYPES, "integer", "number", "boolean", "nil", "null"]);
+
+/** What to produce when a type gives no better hint: for text, and for unknown types. */
+interface MockFallback {
+  text: string;
+  unknown: any;
+}
+
+const PAYLOAD_FALLBACK: MockFallback = { text: "", unknown: {} };
+
+function hasProperties(def: any): boolean {
+  return Boolean(
+    def?.properties && typeof def.properties === "object" && Object.keys(def.properties).length > 0
+  );
+}
+
+function mockArray(
+  def: any,
+  itemTypeName: string,
+  typesMap: Record<string, any>,
+  depth: number
+): any[] {
+  if (depth > MAX_MOCK_DEPTH) return [];
+  // `type: array` names its members in `items`; `Foo[]` names them in the expression itself.
+  const rawItems = (Array.isArray(def.items) ? def.items[0] : def.items) ?? itemTypeName;
+  if (!rawItems) return [];
+
+  const item = typeof rawItems === "string" ? { type: rawItems } : rawItems;
+  const { typeName, isArray } = cleanTypeName(item.type);
+  const isBareScalar =
+    !isArray &&
+    !typesMap[typeName] &&
+    !hasProperties(item) &&
+    (SCALAR_TYPES.has(typeName.toLowerCase()) || typeName === "any" || typeName === "") &&
+    [item.example, item.structuredExample, item.examples, item.default, item.enum].every(
+      facet => facet === undefined
+    );
+  if (isBareScalar) return [];
+
+  return [mockValue(resolveDefinition("", item, typesMap), typesMap, depth, PAYLOAD_FALLBACK)];
+}
+
+function mockValue(
+  def: ResolvedTypeDefinition,
+  typesMap: Record<string, any>,
+  depth: number,
+  fallback: MockFallback
+): any {
+  if (def.structuredExample !== undefined) return normalizeExampleValue(def.structuredExample);
+  if (def.example !== undefined) return normalizeExampleValue(def.example);
+  const [firstExample] = Object.values(def.examples || {});
+  if (firstExample !== undefined) return normalizeExampleValue(firstExample);
+  if (def.default !== undefined) return def.default;
+  if (Array.isArray(def.enum) && def.enum.length > 0) return _.sample(def.enum);
+
+  const { typeName, isArray } = cleanTypeName(def.type);
+  if (isArray) return mockArray(def, typeName, typesMap, depth);
+
+  // Declared types win over built-ins, so a type called `File` or `Number` is still honoured.
+  const parent = resolveTypeDefinition(typeName, typesMap);
+  if (hasProperties(def)) {
+    if (depth > MAX_MOCK_DEPTH) return {};
+    const obj: Record<string, any> = {};
+    for (const [key, prop] of Object.entries(def.properties || {})) {
+      obj[key] = mockValueFromProperty(prop, typesMap, depth + (parent ? 2 : 1));
+    }
+    return obj;
+  }
+  if (parent) {
+    return depth > MAX_MOCK_DEPTH
+      ? fallback.unknown
+      : mockValue(parent, typesMap, depth + 1, fallback);
+  }
+
+  const lower = typeName.toLowerCase();
+  if (lower === "array") return mockArray(def, "", typesMap, depth);
+  if (lower === "object") return {};
+  if (lower === "integer" || lower === "number") return 0;
+  if (lower === "boolean") return true;
+  if (lower === "nil" || lower === "null") return null;
+  if (TEXT_TYPES.has(lower)) return fallback.text;
+  return fallback.unknown;
+}
+
 export function mockValueFromProperty(
   prop: any,
   typesMap: Record<string, any> = {},
   depth = 0
 ): any {
-  if (depth > 5 || !prop) return "";
-  if (prop.example !== undefined) return normalizeExampleValue(prop.example);
-  if (prop.structuredExample !== undefined) return normalizeExampleValue(prop.structuredExample);
-  if (prop.default !== undefined) return prop.default;
-  if (Array.isArray(prop.enum) && prop.enum.length > 0) return _.sample(prop.enum);
-
-  const rawType = Array.isArray(prop.type) ? prop.type[0] : prop.type;
-  const { typeName, isArray } = cleanTypeName(rawType || prop.typePropertyKind || "string");
-  const lower = typeName.toLowerCase();
-
-  if (isArray || lower === "array") {
-    const rawItems = Array.isArray(prop.items) ? prop.items[0] : prop.items;
-    const itemClean = cleanTypeName(rawItems);
-    if (itemClean.typeName && typesMap[itemClean.typeName]) {
-      const itemResolved = resolveTypeDefinition(itemClean.typeName, typesMap);
-      if (itemResolved) {
-        return [mockValueFromResolvedType(itemResolved, typesMap, depth + 1)];
-      }
-    }
-    return [];
-  }
-
-  if (lower === "integer" || lower === "number") return 0;
-  if (lower === "boolean") return true;
-  if (lower === "object") {
-    if (prop.properties && typeof prop.properties === "object") {
-      const obj: Record<string, any> = {};
-      for (const [k, v] of Object.entries(prop.properties)) {
-        obj[k] = mockValueFromProperty(v, typesMap, depth + 1);
-      }
-      return obj;
-    }
-    return {};
-  }
-
-  if (typeName && typesMap[typeName]) {
-    const customResolved = resolveTypeDefinition(typeName, typesMap);
-    if (customResolved) {
-      return mockValueFromResolvedType(customResolved, typesMap, depth + 1);
-    }
-  }
-
-  return prop.name || "";
+  if (!prop) return "";
+  const def = typeof prop === "string" ? { type: prop } : prop;
+  const name = def.name || "";
+  return mockValue(resolveDefinition(name, def, typesMap), typesMap, depth, {
+    text: name,
+    unknown: name
+  });
 }
 
 export function mockValueFromResolvedType(
@@ -194,35 +270,21 @@ export function mockValueFromResolvedType(
   typesMap: Record<string, any> = {},
   depth = 0
 ): any {
-  if (resolved.example !== undefined) return normalizeExampleValue(resolved.example);
-  if (resolved.structuredExample !== undefined) return normalizeExampleValue(resolved.structuredExample);
-  if (Array.isArray(resolved.examples) && resolved.examples.length > 0) {
-    return normalizeExampleValue(resolved.examples[0]);
-  }
-
-  const { typeName, isArray } = cleanTypeName(resolved.type);
-  if (isArray || typeName.toLowerCase() === "array") {
-    const rawItems = Array.isArray(resolved.items) ? resolved.items[0] : resolved.items;
-    const itemClean = cleanTypeName(rawItems);
-    if (itemClean.typeName && typesMap[itemClean.typeName]) {
-      const itemResolved = resolveTypeDefinition(itemClean.typeName, typesMap);
-      if (itemResolved) {
-        return [mockValueFromResolvedType(itemResolved, typesMap, depth + 1)];
-      }
-    }
-    return [];
-  }
-
-  const obj: Record<string, any> = {};
-  for (const [k, v] of Object.entries(resolved.properties || {})) {
-    obj[k] = mockValueFromProperty(v, typesMap, depth + 1);
-  }
-  return obj;
+  return mockValue(resolved, typesMap, depth, PAYLOAD_FALLBACK);
 }
 
 export function extractExamples(
   body: any,
   typesMap: Record<string, any> = {}
+): NormalizedExample[] {
+  return collectExamples(body, typesMap, new Set());
+}
+
+/** `visited` holds the type names already followed, so self-referencing types terminate. */
+function collectExamples(
+  body: any,
+  typesMap: Record<string, any>,
+  visited: Set<string>
 ): NormalizedExample[] {
   if (!body) return [];
   const results: NormalizedExample[] = [];
@@ -253,11 +315,10 @@ export function extractExamples(
     results.length === 0 &&
     (body.example !== undefined || body.structuredExample !== undefined)
   ) {
-    const raw =
-      body.structuredExample !== undefined ? body.structuredExample : body.example;
-    const name = raw?.name || "default";
+    const raw = body.structuredExample !== undefined ? body.structuredExample : body.example;
     results.push({
-      name,
+      // Only the parser's wrapper carries an example name; in a payload `name` is just data.
+      name: body.structuredExample?.name || "default",
       value: normalizeExampleValue(raw)
     });
   }
@@ -265,36 +326,38 @@ export function extractExamples(
   // 3. Examples from referenced RAML 1.0 type
   if (results.length === 0 && body.type) {
     const { typeName, isArray } = cleanTypeName(body.type);
-    let resolved = resolveTypeDefinition(typeName, typesMap);
+    const rawItems = Array.isArray(body.items) ? body.items[0] : body.items;
+    const itemType = cleanTypeName(rawItems);
 
-    if (!resolved && (body.items || isArray)) {
-      const rawItems = Array.isArray(body.items) ? body.items[0] : body.items;
-      const itemClean = cleanTypeName(rawItems);
-      resolved = resolveTypeDefinition(itemClean.typeName, typesMap);
-      if (resolved) {
-        const typeExamples = extractExamples(resolved, typesMap);
-        for (const ex of typeExamples) {
-          results.push({
-            name: ex.name,
-            value: [ex.value]
-          });
-        }
-        return results;
-      }
+    let referenced = typeName;
+    let wrap = isArray;
+    if (!typesMap[typeName] && itemType.typeName && !itemType.isArray) {
+      referenced = itemType.typeName;
+      wrap = true;
     }
+    if (visited.has(referenced)) return results;
 
+    const resolved = resolveTypeDefinition(referenced, typesMap);
     if (resolved) {
-      const typeExamples = extractExamples(resolved, typesMap);
-      for (const ex of typeExamples) {
-        results.push({
-          name: ex.name,
-          value: isArray ? [ex.value] : ex.value
-        });
+      const next = new Set(visited).add(referenced);
+      for (const ex of collectExamples(resolved, typesMap, next)) {
+        results.push({ name: ex.name, value: wrap ? [ex.value] : ex.value });
       }
     }
   }
 
   return results;
+}
+
+/** The JSON Schema behind a RAML 0.8 `schema:` body, when it has one. */
+function parseJsonSchema(schemaContent: any): any {
+  if (typeof schemaContent !== "string") return undefined;
+  try {
+    const schema = JSON.parse(schemaContent);
+    return schema && typeof schema === "object" ? schema : undefined;
+  } catch {
+    return undefined; // XSD or free text
+  }
 }
 
 export function generateMockResponse(
@@ -303,57 +366,9 @@ export function generateMockResponse(
 ): any {
   if (!body) return {};
 
-  // If RAML 0.8 schemaContent is present without explicit properties
-  let properties = body.properties;
-  if (body.schemaContent && (!properties || Object.keys(properties).length === 0)) {
-    try {
-      const parsed = JSON.parse(body.schemaContent);
-      if (parsed.properties && typeof parsed.properties === "object") {
-        properties = parsed.properties;
-      }
-    } catch {}
-  }
-
-  const { typeName, isArray } = cleanTypeName(body.type);
-  const isExplicitArray = isArray || typeName.toLowerCase() === "array";
-
-  // If body has explicit properties
-  if (properties && Object.keys(properties).length > 0) {
-    const res: Record<string, any> = {};
-    for (const [k, v] of Object.entries(properties)) {
-      res[k] = mockValueFromProperty(v, typesMap);
-    }
-    return isExplicitArray ? [res] : res;
-  }
-
-  // If body is an array referencing an items type
-  if (isExplicitArray) {
-    const rawItems = Array.isArray(body.items) ? body.items[0] : body.items;
-    const itemClean = cleanTypeName(rawItems);
-    if (itemClean.typeName && typesMap[itemClean.typeName]) {
-      const resolved = resolveTypeDefinition(itemClean.typeName, typesMap);
-      if (resolved) {
-        return [mockValueFromResolvedType(resolved, typesMap)];
-      }
-    }
-    return [];
-  }
-
-  // If body references a custom type in typesMap
-  if (typeName && typesMap[typeName]) {
-    const resolved = resolveTypeDefinition(typeName, typesMap);
-    if (resolved) {
-      return mockValueFromResolvedType(resolved, typesMap);
-    }
-  }
-
-  // Built-in primitive types
-  const lower = typeName.toLowerCase();
-  if (lower === "integer" || lower === "number") return 0;
-  if (lower === "boolean") return true;
-  if (lower === "string") return "";
-
-  return {};
+  const schema = hasProperties(body) ? undefined : parseJsonSchema(body.schemaContent);
+  const def = schema || body;
+  return mockValue(resolveDefinition("", def, typesMap), typesMap, 0, PAYLOAD_FALLBACK);
 }
 
 export function ramlResourcesToEndpoints(
@@ -393,3 +408,20 @@ export function ramlResourcesToEndpoints(
   return endpoints;
 }
 
+/** Ranks each path segment: 0 literal, 1 partly templated (`{id}.json`), 2 fully templated. */
+function pathSpecificity(route: string): string {
+  return route
+    .split("/")
+    .map(segment => (!segment.includes("{") ? "0" : /^\{[^}]*\}$/.test(segment) ? "2" : "1"))
+    .join("");
+}
+
+/**
+ * Sort comparator that puts literal paths ahead of templated ones, so `/users/me` is not swallowed
+ * by `/users/{id}`. Paths of equal rank keep their declaration order.
+ */
+export function compareRoutes(a: string, b: string): number {
+  const rankA = pathSpecificity(a);
+  const rankB = pathSpecificity(b);
+  return rankA < rankB ? -1 : rankA > rankB ? 1 : 0;
+}

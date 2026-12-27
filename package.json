@@ -44,7 +44,7 @@
     "osprey": "^1.0.0",
     "osprey-resources": "^1.0.0",
     "raml-1-parser": "^1.1.67",
-    "yargs": "^18.2.0"
+    "yargs": "^18.2.1"
   },
   "repository": {
     "type": "git",
@@ -55,23 +55,23 @@
   },
   "homepage": "https://github.com/jayjaybeeuk/ramlizer#readme",
   "devDependencies": {
-    "@rollup/plugin-node-resolve": "^16.0.3",
-    "@rollup/plugin-typescript": "^12.3.1",
-    "@semantic-release/changelog": "^6.0.3",
-    "@semantic-release/git": "^10.0.1",
-    "@types/body-parser": "^1.19.6",
+    "@rollup/plugin-node-resolve": "^16.1.0",
+    "@rollup/plugin-typescript": "^12.4.0",
+    "@semantic-release/changelog": "^8.0.0",
+    "@semantic-release/git": "^12.0.0",
+    "@types/body-parser": "^2.2.0",
     "@types/cors": "^2.8.19",
     "@types/finalhandler": "^1.2.4",
-    "@types/lodash": "^4.17.27",
+    "@types/lodash": "^4.17.28",
     "@types/morgan": "^1.9.10",
     "@types/negotiator": "^0.6.5",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/yargs": "^17.0.35",
-    "rollup": "^4.67.4",
-    "semantic-release": "^25.0.9",
+    "rollup": "^5.2.1",
+    "semantic-release": "^26.0.3",
     "tslib": "^2.9.1",
-    "tsx": "^4.23.15",
-    "typescript": "^5.9.3"
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.3"
   },
   "overrides": {
     "underscore": "^1.13.8",

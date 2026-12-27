@@ -146,7 +146,12 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     apiPath("/api/log"),
     guard((req, res) => {
       const since = Number(queryParam(req, "since") || 0);
-      sendJson(res, 200, { entries: ctx.getRequestLog(Number.isFinite(since) ? since : 0) });
+      // `lastId` lets a client notice its cursor is ahead of the server, i.e. ramlizer restarted.
+      const lastId = ctx.getRequestLog().at(-1)?.id ?? 0;
+      sendJson(res, 200, {
+        entries: ctx.getRequestLog(Number.isFinite(since) ? since : 0),
+        lastId
+      });
     })
   );
 
