@@ -1,4 +1,5 @@
 import { extractExamples, generateMockResponse } from "./raml";
+import { EXAMPLE_PLACEHOLDER } from "./types";
 import type {
   CatalogueOperation,
   CatalogueResponse,
@@ -53,8 +54,7 @@ export function buildResponse(
   };
 
   if (firstBody && examples.length === 0) {
-    // generateMockResponse mutates the body it is given, so work on a copy.
-    result.generated = generateMockResponse(structuredClone(firstBody), typesMap);
+    result.generated = generateMockResponse(firstBody, typesMap);
   }
 
   return result;
@@ -86,7 +86,7 @@ export function buildCatalogue(
         const defaultExample =
           defaultResponse && defaultResponse.examples.length > 0
             ? defaultResponse.examples[0].name
-            : "none";
+            : EXAMPLE_PLACEHOLDER.none;
 
         operations.push({
           key: operationKey(method, route),
@@ -115,7 +115,7 @@ export function effectiveExample(
   requestedExample?: string
 ): string {
   const response = operation.responses.find(r => r.code === code);
-  if (!response || response.examples.length === 0) return "none";
+  if (!response || response.examples.length === 0) return EXAMPLE_PLACEHOLDER.none;
   const match = response.examples.find(ex => ex.name === requestedExample);
   return match ? match.name : response.examples[0].name;
 }

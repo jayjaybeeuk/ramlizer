@@ -86,7 +86,7 @@ Open **http://localhost:8080/ramlizer/** while ramlizer is running to switch sce
 
 - **Switch responses** – every endpoint lists each response code and named example declared in the RAML (plus "generated" for responses ramlizer synthesises). Click one and the very next call to that endpoint returns it.
 - **Preview & try** – see the exact payload that will be served, and fire a real request at the mock from the page.
-- **Switch RAML files** – turn whole files on or off. When two enabled files declare the same method and route, the one listed first serves it and the other is marked *shadowed*, so you can keep alternative versions of an API side by side and flip between them.
+- **Switch RAML files** – turn whole files on or off. When two enabled files declare the same method and route, the one listed first serves it and the other is marked *shadowed*, so you can keep alternative versions of an API side by side and flip between them. A file that can't be loaded is listed with its error and the rest are still served.
 - **Reload RAML** – re-read the folder from disk to pick up edited, added or removed files without restarting.
 - **Live requests** – a running log of calls to the mock, showing which status and example each one received.
 - **Copy curl** – copies the configuration call for the current selection, ready to paste into a test script.
@@ -104,7 +104,7 @@ The interface is built on a JSON API under the same endpoint (`/ramlizer` by def
 | `POST` | `/ramlizer/api/reset` | `{}` or `{ "method", "route" }` | Restore defaults for everything, or for one endpoint |
 | `POST` | `/ramlizer/api/spec` | `{ "id": "example_login.raml", "enabled": false }` | Turn a RAML file on or off |
 | `POST` | `/ramlizer/api/reload` | `{}` | Re-read RAML files from disk |
-| `GET` | `/ramlizer/api/log?since=<id>` | – | Mock requests received after `id` |
+| `GET` | `/ramlizer/api/log?since=<id>` | – | Mock requests received after `id` (`entries`), and the newest id (`lastId`). A `lastId` lower than your `since` means ramlizer has restarted |
 
 The original `POST /ramlizer` endpoint described above is unchanged.
 
@@ -113,6 +113,8 @@ The admin interface and API have no authentication, so only run ramlizer on netw
 #### Multiple RAML files
 
 If you add multiple files to the target RAML folder, Ramlizer will process them all and create multiple end-points from your files.
+
+Literal routes take precedence over templated ones, so `/users/me` is served even when `/users/{id}` is declared first or in another file.
 
 #### RAML specification support
 
@@ -144,7 +146,7 @@ This option sets the destination folder where the Ramlizer script will look for 
 
 _--port_
 
-This option sets the port Ramlizer will use. By default this is '8080'.
+This option sets the port Ramlizer will use. By default this is '8080'. Use `0` to let the operating system pick a free port.
 
 _--endpoint_
 

@@ -12,6 +12,7 @@ import Negotiator from "negotiator";
 import cors from "cors";
 
 import {
+  compareRoutes,
   extractExamples,
   extractTypesMap,
   generateMockResponse,
@@ -25,6 +26,7 @@ import {
   operationKey
 } from "./catalogue";
 import { registerAdminRoutes } from "./admin";
+import { EXAMPLE_PLACEHOLDER } from "./types";
 import type {
   OperationState,
   RamlizerOptions,
@@ -52,7 +54,23 @@ const ora = (oraModule as any)?.default || oraModule;
 
 const REQUEST_LOG_LIMIT = 200;
 
-type Source = { kind: "folder" | "file"; path: string };
+/** Mock clients may post large payloads; body-parser's 100kb default would answer 413 for them. */
+const REQUEST_BODY_LIMIT = "50mb";
+const DEFAULT_PORT = 8080;
+
+const SOURCE_KIND = { folder: "folder", file: "file" } as const;
+type Source = { kind: (typeof SOURCE_KIND)[keyof typeof SOURCE_KIND]; path: string };
+
+const RAML_FILE = /\.raml$/;
+
+/** 0 is a valid port (the OS picks a free one); anything that is not a number uses the default. */
+function resolvePort(port: unknown): number {
+  return typeof port === "number" && Number.isFinite(port) ? port : DEFAULT_PORT;
+}
+
+function messageOf(err: any): string {
+  return err?.message ? String(err.message) : String(err);
+}
 
 export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance {
   const silent = Boolean(options.silent);
@@ -123,7 +141,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
         const body = (type ? bodies[type] : Object.values(bodies)[0]) || {};
 
         let response: any;
-        let servedExample = "generated";
+        let servedExample: string = EXAMPLE_PLACEHOLDER.generated;
         const specTypes = specs.get(specId)?.types;
         const effectiveTypes = specTypes ? { ...knownTypes, ...specTypes } : knownTypes;
         const examples = extractExamples(body, effectiveTypes);
@@ -135,7 +153,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
           response = plannedExample.value;
           servedExample = plannedExample.name;
         } else if (types.length === 0) {
-          servedExample = "none";
+          servedExample = EXAMPLE_PLACEHOLDER.none;
         } else {
           response = generateMockResponse(body, effectiveTypes);
         }
@@ -178,8 +196,18 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     for (const spec of enabled) Object.assign(knownTypes, spec.types);
 
     const router = osprey.Router();
-    for (const spec of enabled) {
-      router.use(resources(ramlResourcesToEndpoints(spec.json.resources), mockHandler(spec.id)));
+    // Sorting is stable, so files declaring the same route are still tried in load order.
+    const endpoints = enabled
+      .flatMap(spec =>
+        ramlResourcesToEndpoints(spec.json.resources).map(endpoint => ({
+          endpoint,
+          path: endpoint.path.value(),
+          specId: spec.id
+        }))
+      )
+      .sort((a, b) => compareRoutes(a.path, b.path));
+    for (const { endpoint, specId } of endpoints) {
+      router.use(resources([endpoint], mockHandler(specId)));
     }
     router.use(osprey.errorHandler());
     mockRouter = router;
@@ -304,16 +332,17 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
         example = String(item.example);
         const response = op.responses.find(r => r.code === code);
         const hasExplicitExamples = Boolean(response?.examples && response.examples.length > 0);
-        const isGenerated = example === "generated" && !hasExplicitExamples;
+        const isGenerated =
+          example === EXAMPLE_PLACEHOLDER.generated && !hasExplicitExamples;
         const known =
-          example === "none" ||
+          example === EXAMPLE_PLACEHOLDER.none ||
           isGenerated ||
           (response?.examples.some(ex => ex.name === example) ?? false);
         if (!known) {
           throw new Error(`The ${code} response of ${item.route} has no example named '${example}'.`);
         }
         if (isGenerated) {
-          example = "none";
+          example = EXAMPLE_PLACEHOLDER.none;
         }
       } else {
         example = effectiveExample(op, code);
@@ -368,13 +397,14 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     return { ...rest, operationCount: operations.length };
   }
 
-  function uniqueSpecId(file: string): string {
+  /** `pending` holds specs that are part of a reload in progress and not yet in `specs`. */
+  function uniqueSpecId(file: string, pending?: Map<string, SpecRecord>): string {
     const existing = orderedSpecs().find(s => s.file === file);
     if (existing) return existing.id;
     const base = path.basename(file);
     let id = base;
     let n = 2;
-    while (specs.has(id)) id = `${base}-${n++}`;
+    while (specs.has(id) || pending?.has(id)) id = `${base}-${n++}`;
     return id;
   }
 
@@ -404,7 +434,26 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     }
   }
 
-  async function loadSpec(file: string): Promise<SpecRecord> {
+  /** Placeholder for a file that could not be loaded, so the admin interface can report why. */
+  function failedSpec(file: string, message: string, pending?: Map<string, SpecRecord>): SpecRecord {
+    return {
+      id: uniqueSpecId(file, pending),
+      file,
+      name: path.basename(file),
+      enabled: true,
+      loadedAt: new Date().toISOString(),
+      error: message,
+      warnings: [],
+      operations: [],
+      types: {}
+    };
+  }
+
+  async function loadSpec(
+    file: string,
+    sharedTypes: Record<string, any> = knownTypes,
+    pending?: Map<string, SpecRecord>
+  ): Promise<SpecRecord> {
     const absolute = path.resolve(file);
     const source = await fs.promises.readFile(absolute, "utf8");
     const api: any = await ramlParser.loadApi(absolute);
@@ -429,10 +478,10 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       warnings = [];
     }
 
-    const id = uniqueSpecId(absolute);
+    const id = uniqueSpecId(absolute, pending);
     // Types from previously loaded files remain visible, matching the original merge behaviour.
     const types = extractTypesMap(json);
-    const typesForCatalogue = { ...knownTypes, ...types };
+    const typesForCatalogue = { ...sharedTypes, ...types };
 
     return {
       id,
@@ -457,9 +506,12 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       .then(spec => {
         if (!sources.some(s => s.path === spec.file)) {
           // Files loaded through loadFolder are tracked by their folder instead.
-          if (!sources.some(s => s.kind === "folder" && path.dirname(spec.file) === s.path)) {
-            sources.push({ kind: "file", path: spec.file });
-          }
+          const coveredByFolder =
+            RAML_FILE.test(spec.file) &&
+            sources.some(
+              s => s.kind === SOURCE_KIND.folder && path.dirname(spec.file) === s.path
+            );
+          if (!coveredByFolder) sources.push({ kind: SOURCE_KIND.file, path: spec.file });
         }
         specs.set(spec.id, spec);
         Object.assign(knownTypes, spec.types);
@@ -482,25 +534,33 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   async function listRamlFiles(folderPath: string): Promise<string[]> {
     const files = await fs.promises.readdir(folderPath);
     return files
-      .filter(el => /\.raml$/.test(el))
+      .filter(el => RAML_FILE.test(el))
       .sort()
       .map(f => path.join(path.resolve(folderPath), f));
   }
 
   async function loadFolder(folderPath: string): Promise<void> {
     const absolute = path.resolve(folderPath);
-    if (!sources.some(s => s.kind === "folder" && s.path === absolute)) {
-      sources.push({ kind: "folder", path: absolute });
+    if (!sources.some(s => s.kind === SOURCE_KIND.folder && s.path === absolute)) {
+      sources.push({ kind: SOURCE_KIND.folder, path: absolute });
     }
     for (const file of await listRamlFiles(absolute)) {
-      await parseRAML(file);
+      try {
+        await parseRAML(file);
+      } catch (err: any) {
+        // Same as reload: one bad file is reported and must not take the others down with it.
+        const failed = failedSpec(file, messageOf(err));
+        specs.set(failed.id, failed);
+        rebuildMockRouter();
+        spinner.warn(`Could not load ${file}: ${failed.error}`);
+      }
     }
   }
 
   async function doReload(): Promise<RamlizerState> {
     const wanted: string[] = [];
     for (const source of sources) {
-      if (source.kind === "folder") {
+      if (source.kind === SOURCE_KIND.folder) {
         try {
           wanted.push(...(await listRamlFiles(source.path)));
         } catch {
@@ -513,39 +573,31 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
 
     const previous = new Map(orderedSpecs().map(s => [s.file, s]));
     const next = new Map<string, SpecRecord>();
-    for (const k of Object.keys(knownTypes)) delete knownTypes[k];
+    // Built up separately: requests are still being served from `knownTypes` while this runs.
+    const reloadedTypes: Record<string, any> = {};
 
-    for (const file of wanted) {
+    // A file can be wanted twice: once by itself and once through its folder.
+    for (const file of new Set(wanted)) {
       const before = previous.get(file);
       try {
         // Progressively accumulate types so each spec can reference types from earlier files,
         // matching the behaviour of the initial sequential parseRAML calls.
-        const spec = await loadSpec(file);
+        const spec = await loadSpec(file, reloadedTypes, next);
         if (before) {
           spec.id = before.id;
           spec.enabled = before.enabled;
           for (const op of spec.operations) op.specId = before.id;
         }
         next.set(spec.id, spec);
-        Object.assign(knownTypes, spec.types);
+        Object.assign(reloadedTypes, spec.types);
       } catch (err: any) {
-        const message = err?.message ? String(err.message) : String(err);
+        const message = messageOf(err);
         spinner.warn(`Could not reload ${file}: ${message}`);
         if (before) {
           next.set(before.id, { ...before, error: message });
         } else {
-          const id = uniqueSpecId(file);
-          next.set(id, {
-            id,
-            file,
-            name: path.basename(file),
-            enabled: true,
-            loadedAt: new Date().toISOString(),
-            error: message,
-            warnings: [],
-            operations: [],
-            types: {}
-          });
+          const failed = failedSpec(file, message, next);
+          next.set(failed.id, failed);
         }
       }
     }
@@ -590,7 +642,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   function startServer(config: RamlizerServerConfig = {}) {
     if (serverStarted) return;
     serverStarted = true;
-    const port = config.port ? config.port : 8080;
+    const port = resolvePort(config.port);
     if (config.endpoint) {
       endpointName = config.endpoint.replace(/^\/+|\/+$/g, "") || "ramlizer";
     }
@@ -599,7 +651,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     if (!silent) {
       app.use(morgan("combined"));
     }
-    app.use(bodyParser.json());
+    app.use(bodyParser.json({ limit: REQUEST_BODY_LIMIT }));
     app.use((err: any, _req: any, res: any, next: any) => {
       if (
         err &&
@@ -648,7 +700,9 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       server.once("error", reject);
       server.listen(port, () => {
         spinner.succeed();
-        spinner.info(`Listening on http://localhost:${port}`);
+        const address = server.address();
+        const boundPort = address && typeof address === "object" ? address.port : port;
+        spinner.info(`Listening on http://localhost:${boundPort}`);
         resolve(server);
       });
     });
@@ -675,7 +729,7 @@ export async function startRamlizer(
   argv: RamlizerOptions & { folder: string }
 ): Promise<StartedRamlizer> {
   const ramlizer = createRamlizer(argv);
-  const port = argv.port ? argv.port : 8080;
+  const port = resolvePort(argv.port);
   ramlizer.startServer(argv);
   await ramlizer.loadFolder(argv.folder);
   const server = await ramlizer.listen(port);
