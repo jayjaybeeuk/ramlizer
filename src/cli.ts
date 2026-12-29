@@ -10,6 +10,11 @@ export async function run(): Promise<void> {
       requiresArg: true,
       type: "string"
     })
+    .option("config", {
+      describe: "JSON file saying where RAML files are pulled from (default: ramlizer.config.json in the folder)",
+      requiresArg: true,
+      type: "string"
+    })
     .option("port", {
       describe: "port to use",
       type: "number"
@@ -23,10 +28,16 @@ export async function run(): Promise<void> {
       type: "boolean",
       default: true
     })
+    .option("allow-origin", {
+      describe: "extra origin or hostname allowed to use the admin interface and API ('*' for any); repeatable",
+      requiresArg: true,
+      type: "string",
+      array: true
+    })
     .demandOption("folder")
     .parseSync();
 
-  await startRamlizer(argv as any);
+  await startRamlizer({ ...(argv as any), allowOrigins: argv.allowOrigin });
 }
 
 run().catch((err: unknown) => {
