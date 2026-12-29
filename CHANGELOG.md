@@ -1,3 +1,16 @@
+# [2.0.0](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.3...v2.0.0) (2026-12-29)
+
+### Features
+
+* pull specs from live sources and restrict the admin API ([4a14a66](https://github.com/jayjaybeeuk/ramlizer/commit/4a14a668198318edba43f2ff3b8ddd1076fb2f38))
+
+### BREAKING CHANGES
+
+* the admin page and API now return 403 to requests from
+  other origins, or addressed to a host name other than localhost or an IP
+  address (for example a Docker service name). Allow them with
+  --allow-origin.
+
 ## [1.4.3](https://github.com/jayjaybeeuk/ramlizer/compare/v1.4.2...v1.4.3) (2026-12-27)
 
 ### Bug Fixes
