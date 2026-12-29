@@ -1,5 +1,7 @@
 import { createUiAssetServer, type UiAsset } from "./ui-assets";
 import { operationKey } from "./catalogue";
+import type { AdminAccess } from "./access";
+import type { LiveResult } from "./live";
 import type {
   OperationState,
   RamlizerState,
@@ -13,6 +15,7 @@ import type {
 export interface AdminContext {
   basePath: string;
   ui: boolean;
+  access: AdminAccess;
   plannedMethodResponseCodes: Record<string, string>;
   plannedMethodExampleNames: Record<string, string>;
   getState: () => RamlizerState;
@@ -20,6 +23,8 @@ export interface AdminContext {
   resetScenarios: (filter?: { method?: string; route?: string }) => number;
   setSpecEnabled: (id: string, enabled: boolean) => SpecSummary;
   reload: () => Promise<RamlizerState>;
+  checkLive: (id?: string) => Promise<LiveResult[]>;
+  pullLatest: (id?: string) => Promise<{ results: LiveResult[]; state: RamlizerState }>;
   getRequestLog: (sinceId?: number) => RequestLogEntry[];
 }
 
@@ -71,6 +76,8 @@ function guard(handler: (req: any, res: any) => unknown | Promise<unknown>) {
  *   POST {base}/api/spec        enable / disable a RAML file ({id, enabled})
  *   POST {base}/api/reload      re-read RAML files from disk
  *   GET  {base}/api/log?since=N recent mock requests
+ *   POST {base}/api/live        compare RAML files with their sources ({id?}), JSON only
+ *   POST {base}/api/pull        pull the configured sources into the files ({id?}), JSON only
  */
 export function registerAdminRoutes(app: any, ctx: AdminContext) {
   const rawBase = ("/" + (ctx.basePath || "")).replace(/\/+/g, "/").replace(/\/+$/, "");
@@ -78,8 +85,16 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
   const assets = createUiAssetServer(base);
   const apiPath = (sub: string) => (base === "/" ? sub : `${base}${sub}`);
 
+  // Checked per route rather than by path prefix, so every spelling the router matches is covered.
+  const route = (method: "get" | "post", path: string, handler: (req: any, res: any) => unknown) =>
+    app[method](path, (req: any, res: any) => {
+      const refused = ctx.access.refusal(req.method, req.headers);
+      if (refused) return sendJson(res, 403, { error: refused });
+      return handler(req, res);
+    });
+
   // Original configuration endpoint, kept byte-for-byte compatible for existing clients.
-  app.post(base, (req: any, res: any) => {
+  route("post", base, (req: any, res: any) => {
     const { method, nextExampleName, nextResponseCode, route }: ScenarioConfigBody =
       req.body || {};
     const key = operationKey(method || "", route || "");
@@ -102,12 +117,14 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     sendJson(res, 200, response);
   });
 
-  app.get(
+  route(
+    "get",
     apiPath("/api/state"),
     guard((_req, res) => sendJson(res, 200, ctx.getState()))
   );
 
-  app.post(
+  route(
+    "post",
     apiPath("/api/select"),
     guard((req, res) => {
       const body = req.body;
@@ -116,7 +133,8 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     })
   );
 
-  app.post(
+  route(
+    "post",
     apiPath("/api/reset"),
     guard((req, res) => {
       const { method, route } = req.body || {};
@@ -125,7 +143,8 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     })
   );
 
-  app.post(
+  route(
+    "post",
     apiPath("/api/spec"),
     guard((req, res) => {
       const { id, enabled } = req.body || {};
@@ -137,12 +156,32 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
     })
   );
 
-  app.post(
+  route(
+    "post",
     apiPath("/api/reload"),
     guard(async (_req, res) => sendJson(res, 200, await ctx.reload()))
   );
 
-  app.get(
+  // Both make the server fetch the configured sources, and a pull writes files.
+  const sourceRoute = (path: string, work: (id?: string) => Promise<unknown>) =>
+    route(
+      "post",
+      apiPath(path),
+      guard(async (req, res) => {
+        // A form on another site cannot send JSON, and a script that does is preflighted.
+        if (!/^\s*application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) {
+          return sendJson(res, 415, { error: "Send a JSON body with Content-Type: application/json." });
+        }
+        const id = req.body?.id;
+        if (id !== undefined && typeof id !== "string") throw new Error("`id` must be a string.");
+        sendJson(res, 200, await work(id));
+      })
+    );
+  sourceRoute("/api/live", async id => ({ results: await ctx.checkLive(id) }));
+  sourceRoute("/api/pull", id => ctx.pullLatest(id));
+
+  route(
+    "get",
     apiPath("/api/log"),
     guard((req, res) => {
       const since = Number(queryParam(req, "since") || 0);
@@ -157,13 +196,13 @@ export function registerAdminRoutes(app: any, ctx: AdminContext) {
 
   if (ctx.ui) {
     const serve = (asset: UiAsset) => (_req: any, res: any) => assets.serve(asset, res);
-    app.get(base, serve("index.html"));
+    route("get", base, serve("index.html"));
     if (base !== "/") {
-      app.get(`${base}/`, serve("index.html"));
+      route("get", `${base}/`, serve("index.html"));
     }
-    app.get(apiPath("/index.html"), serve("index.html"));
-    app.get(apiPath("/app.js"), serve("app.js"));
-    app.get(apiPath("/app.css"), serve("app.css"));
+    route("get", apiPath("/index.html"), serve("index.html"));
+    route("get", apiPath("/app.js"), serve("app.js"));
+    route("get", apiPath("/app.css"), serve("app.css"));
   }
 
   return { available: ctx.ui && assets.available };

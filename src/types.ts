@@ -1,4 +1,6 @@
 import type http from "node:http";
+import type { RamlizerConfig } from "./config";
+import type { LiveResult } from "./live";
 
 export interface EndpointOperation {
   method: {
@@ -28,7 +30,11 @@ export interface RamlizerOptions {
   silent?: boolean;
   /** Serve the graphical admin interface at `/<endpoint>/` (default: true). */
   ui?: boolean;
+  /** Origins or hostnames, beyond localhost, that may use the admin interface and API; `*` allows any. */
+  allowOrigins?: string[];
   folder?: string;
+  /** Where RAML files are pulled from: an object, or the path of a JSON file (default: `ramlizer.config.json` in the folder). */
+  config?: string | RamlizerConfig;
   port?: number;
   endpoint?: string;
   [key: string]: any;
@@ -38,6 +44,7 @@ export interface RamlizerServerConfig {
   port?: number;
   endpoint?: string;
   ui?: boolean;
+  allowOrigins?: string[];
   [key: string]: any;
 }
 
@@ -59,6 +66,10 @@ export interface RamlizerInstance {
   setSpecEnabled: (id: string, enabled: boolean) => SpecSummary;
   /** Re-read every loaded folder and file from disk. */
   reload: () => Promise<RamlizerState>;
+  /** Compare RAML files with their `source` URLs without writing them (default: every pullable file). */
+  checkLive: (id?: string) => Promise<LiveResult[]>;
+  /** Download each configured `source` into its file, then reload (default: every pullable file). */
+  pullLatest: (id?: string) => Promise<{ results: LiveResult[]; state: RamlizerState }>;
   /** Most recent mock requests, newest last. */
   getRequestLog: (sinceId?: number) => RequestLogEntry[];
 }
@@ -152,10 +163,18 @@ export interface SpecRecord {
   operations: CatalogueOperation[];
   json?: any;
   types: Record<string, any>;
+  /** Changes when the loaded document does. */
+  revision?: string;
 }
 
 export type SpecSummary = Omit<SpecRecord, "json" | "types" | "operations"> & {
   operationCount: number;
+  /** The configured `source` URL, with any credentials and query values hidden. */
+  live?: string;
+  /** The file relative to the working directory. */
+  localPath?: string;
+  /** The file has a configured `source`, so it can be compared with live and pulled. */
+  pullable?: boolean;
 };
 
 export interface OperationState extends CatalogueOperation {

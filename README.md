@@ -84,14 +84,53 @@ And here's the JSON response when you call the `/login` endpoint:
 
 Open **http://localhost:8080/ramlizer/** while ramlizer is running to switch scenarios from a browser instead of with `curl`:
 
+![The ramlizer admin page: RAML files with their live status on the left, endpoints and their responses in the middle, live requests on the right](docs/images/admin-overview.png)
+
 - **Switch responses** – every endpoint lists each response code and named example declared in the RAML (plus "generated" for responses ramlizer synthesises). Click one and the very next call to that endpoint returns it.
 - **Preview & try** – see the exact payload that will be served, and fire a real request at the mock from the page.
 - **Switch RAML files** – turn whole files on or off. When two enabled files declare the same method and route, the one listed first serves it and the other is marked *shadowed*, so you can keep alternative versions of an API side by side and flip between them. A file that can't be loaded is listed with its error and the rest are still served.
 - **Reload RAML** – re-read the folder from disk to pick up edited, added or removed files without restarting.
 - **Live requests** – a running log of calls to the mock, showing which status and example each one received.
 - **Copy curl** – copies the configuration call for the current selection, ready to paste into a test script.
+- **Live status and Pull latest** – for files with a `source` URL, see whether they are in step with the live spec and update them. See [Pulling from the admin page](#pulling-from-the-admin-page).
+
+![POST /login opened in the admin page: the 400 badPassword response is selected, with its preview and the result of trying it](docs/images/admin-expanded.png)
 
 Pass `--no-ui` to turn the interface off; the API below stays available.
+
+#### Pulling from the admin page
+
+Put a `ramlizer.config.json` in the RAML folder (or point `--config` at one) to say where files come from. Keys are RAML file paths relative to the config file:
+
+```json
+{
+  "headers": { "Authorization": "Bearer ${API_TOKEN}" },
+  "specs": {
+    "example_users.raml": { "source": "https://api.example.com/users.raml" },
+    "example_login.raml": { "source": "https://api.example.com/login.raml" }
+  }
+}
+```
+
+`headers` can be set for all files or per file, and `${NAME}` is read from the environment so tokens need not be committed.
+
+For each of those files the RAML files panel shows the local path, the live address (credentials and query values are hidden) and:
+
+- **A status light**, checked when the page opens and again when the file changes and is reloaded: green is in step, red is out of step, amber means the live spec could not be fetched or read. Comment and formatting differences count as in step. Checking does not write to your spec file.
+- **A ✓ or ⚠ icon.** Click it for the number of contract changes and the details, with breaking ones marked. **Check again** is there too.
+- **Pull latest.** Downloads the source into the file, then reloads. Scenario choices are kept for operations that still exist. If the download fails or doesn't parse, the existing file is kept and the mock keeps serving it.
+
+With more than one such file, **Pull all** pulls them together. Each gets its own result, so one failing download doesn't stop the others.
+
+![The popover for an out-of-step file, listing five contract changes with two marked as breaking](docs/images/live-changes.png)
+
+Things to know:
+
+- Only the file at the `source` URL is downloaded. Anything it pulls in with `!include` or `uses` is read from your local copy, so changes to those files are neither detected nor pulled.
+- The local file must already exist: ramlizer does not load specs straight from a URL.
+- A check writes a short-lived `.pulling-*` file next to the spec.
+- Only the `source` URLs in your config are ever fetched.
+- Embedding ramlizer? Pass `config` (a path or the object itself) to `createRamlizer`; `checkLive()` and `pullLatest()` are on the instance.
 
 #### Admin API
 
@@ -104,11 +143,24 @@ The interface is built on a JSON API under the same endpoint (`/ramlizer` by def
 | `POST` | `/ramlizer/api/reset` | `{}` or `{ "method", "route" }` | Restore defaults for everything, or for one endpoint |
 | `POST` | `/ramlizer/api/spec` | `{ "id": "example_login.raml", "enabled": false }` | Turn a RAML file on or off |
 | `POST` | `/ramlizer/api/reload` | `{}` | Re-read RAML files from disk |
+| `POST` | `/ramlizer/api/live` | `{}` or `{ "id" }` | Compare files with their `source` without writing them. JSON only |
+| `POST` | `/ramlizer/api/pull` | `{}` or `{ "id" }` | Pull the configured `source` into the file and reload. Returns a result per file and the new state. JSON only |
 | `GET` | `/ramlizer/api/log?since=<id>` | – | Mock requests received after `id` (`entries`), and the newest id (`lastId`). A `lastId` lower than your `since` means ramlizer has restarted |
 
 The original `POST /ramlizer` endpoint described above is unchanged.
 
 The admin interface and API have no authentication, so only run ramlizer on networks you trust.
+
+#### Who can call the admin API
+
+So that other websites open in your browser can't use it, the admin page and API (including `POST /ramlizer`) only answer:
+
+- requests addressed to `localhost` or an IP address,
+- from pages on `localhost`, from the admin page itself, or from clients that send no `Origin` (such as `curl` and test runners).
+
+Anything else gets a `403`. If you reach ramlizer by another host name (a Docker service name, for example) or call the admin API from a page on another origin, allow it with `--allow-origin`, or `allowOrigins` when embedding.
+
+Mock routes are not restricted: apps on any origin can call them.
 
 #### Multiple RAML files
 
@@ -144,6 +196,10 @@ _--folder_
 
 This option sets the destination folder where the Ramlizer script will look for RAML files.
 
+_--config_
+
+This option sets the JSON file that says where RAML files are pulled from. By default this is `ramlizer.config.json` in the RAML folder, if there is one.
+
 _--port_
 
 This option sets the port Ramlizer will use. By default this is '8080'. Use `0` to let the operating system pick a free port.
@@ -151,6 +207,10 @@ This option sets the port Ramlizer will use. By default this is '8080'. Use `0` 
 _--endpoint_
 
 This option sets the endpoint Ramlizer will use for its endpoint. By default this is 'ramlizer'.
+
+_--allow-origin_
+
+An extra origin (`http://devbox:3000`) or host name (`devbox`, any port) that may use the admin page and API. Repeat it for more than one. `*` turns the checks off.
 
 _--no-ui_
 

@@ -1,6 +1,7 @@
 import oraModule from "ora";
 import http from "node:http";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import * as ramlParser from "raml-1-parser";
 import osprey from "osprey";
@@ -26,6 +27,10 @@ import {
   operationKey
 } from "./catalogue";
 import { registerAdminRoutes } from "./admin";
+import { createAdminAccess } from "./access";
+import { CONFIG_FILE, parseConfig, readConfigFile, type LoadedConfig } from "./config";
+import { pullFile, redactUrl, TEMP_PREFIX, type PullTarget } from "./pull";
+import type { LiveResult } from "./live";
 import { EXAMPLE_PLACEHOLDER } from "./types";
 import type {
   OperationState,
@@ -42,6 +47,8 @@ import type {
 
 export * from "./types";
 export * from "./raml";
+export * from "./live";
+export { CONFIG_FILE, type RamlizerConfig, type SpecConfig } from "./config";
 export {
   buildCatalogue,
   buildOperationStates,
@@ -99,6 +106,25 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   let mockRouter: any = null;
   let mockRouterMounted = false;
   let reloadChain: Promise<unknown> = Promise.resolve();
+
+  /* ------------------------------------------------------------------ source config */
+
+  let config: LoadedConfig | undefined;
+  /** Re-read on reload; only set when the config came from a file. */
+  let configFile: string | undefined;
+  if (typeof options.config === "string") {
+    configFile = path.resolve(options.config);
+    config = readConfigFile(configFile);
+  } else if (options.config) {
+    config = parseConfig(options.config, process.cwd());
+  }
+
+  function configFor(file: string) {
+    if (!config) return undefined;
+    const dir = config.dir;
+    const entry = Object.entries(config.specs).find(([name]) => path.resolve(dir, name) === file);
+    return entry?.[1];
+  }
 
   const app = osprey.Router();
   app.use(cors());
@@ -394,7 +420,15 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
 
   function summariseSpec(spec: SpecRecord): SpecSummary {
     const { json: _json, types: _types, operations, ...rest } = spec;
-    return { ...rest, operationCount: operations.length };
+    const source = configFor(spec.file)?.source;
+    const relative = path.relative(process.cwd(), spec.file);
+    return {
+      ...rest,
+      // A path full of `../` is harder to read than the full one.
+      localPath: !relative || relative.startsWith("..") ? spec.file : relative,
+      ...(source ? { live: redactUrl(source), pullable: true } : {}),
+      operationCount: operations.length
+    };
   }
 
   /** `pending` holds specs that are part of a reload in progress and not yet in `specs`. */
@@ -495,7 +529,8 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       warnings,
       operations: buildCatalogue(json, id, typesForCatalogue),
       json,
-      types
+      types,
+      revision: createHash("sha1").update(JSON.stringify(json)).digest("hex").slice(0, 12)
     };
   }
 
@@ -534,13 +569,18 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   async function listRamlFiles(folderPath: string): Promise<string[]> {
     const files = await fs.promises.readdir(folderPath);
     return files
-      .filter(el => RAML_FILE.test(el))
+      .filter(el => RAML_FILE.test(el) && !el.startsWith(TEMP_PREFIX))
       .sort()
       .map(f => path.join(path.resolve(folderPath), f));
   }
 
   async function loadFolder(folderPath: string): Promise<void> {
     const absolute = path.resolve(folderPath);
+    const found = path.join(absolute, CONFIG_FILE);
+    if (!config && !options.config && fs.existsSync(found)) {
+      configFile = found;
+      config = readConfigFile(found);
+    }
     if (!sources.some(s => s.kind === SOURCE_KIND.folder && s.path === absolute)) {
       sources.push({ kind: SOURCE_KIND.folder, path: absolute });
     }
@@ -558,6 +598,15 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   }
 
   async function doReload(): Promise<RamlizerState> {
+    if (configFile) {
+      try {
+        config = readConfigFile(configFile);
+      } catch (err: any) {
+        // Keep the last good config rather than losing every source over a half-saved file.
+        spinner.warn(messageOf(err));
+      }
+    }
+
     const wanted: string[] = [];
     for (const source of sources) {
       if (source.kind === SOURCE_KIND.folder) {
@@ -628,6 +677,56 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     return summariseSpec(spec);
   }
 
+  /* ------------------------------------------------------------------ live specs */
+
+  /** The files a check or pull applies to. Only ids are accepted: URLs come from the config. */
+  function pullTargets(id?: string): PullTarget[] {
+    const targets = orderedSpecs().flatMap(spec => {
+      const own = configFor(spec.file);
+      if (!own || (id !== undefined && spec.id !== id)) return [];
+      return [
+        {
+          id: spec.id,
+          file: spec.file,
+          source: own.source,
+          headers: { ...config?.headers, ...own.headers }
+        }
+      ];
+    });
+    if (id !== undefined && targets.length === 0) {
+      throw new Error(
+        specs.has(id)
+          ? `'${id}' needs a \`source\` in the config to be pulled.`
+          : `No RAML file with id '${id}' is loaded.`
+      );
+    }
+    return targets;
+  }
+
+  async function checkLive(id?: string): Promise<LiveResult[]> {
+    return Promise.all(pullTargets(id).map(target => pullFile(target, true)));
+  }
+
+  /** Pulls of one file queue up, so two cannot write it at once. Different files run together. */
+  const pullChains = new Map<string, Promise<unknown>>();
+
+  async function pullLatest(id?: string): Promise<{ results: LiveResult[]; state: RamlizerState }> {
+    const results = await Promise.all(
+      pullTargets(id).map(target => {
+        const run = async () => {
+          const result = await pullFile(target, false);
+          if (result.error) spinner.warn(`${target.id}: could not pull - ${result.error}`);
+          else spinner.info(`${target.id}: ${result.updated ? "pulled the latest spec" : "already up to date"}`);
+          return result;
+        };
+        const next = (pullChains.get(target.file) ?? Promise.resolve()).then(run, run);
+        pullChains.set(target.file, next.catch(() => undefined));
+        return next;
+      })
+    );
+    return { results, state: await reload() };
+  }
+
   function getRequestLog(sinceId = 0): RequestLogEntry[] {
     if (sinceId > 0 && requestLog.length > 0 && requestLog[requestLog.length - 1].id < sinceId) {
       // sinceId is beyond the newest entry (e.g. after a server restart): nothing new to report.
@@ -641,6 +740,8 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
   let serverStarted = false;
   function startServer(config: RamlizerServerConfig = {}) {
     if (serverStarted) return;
+    // Before anything is wired up, so a mistyped entry fails the start cleanly.
+    const access = createAdminAccess(config.allowOrigins ?? options.allowOrigins);
     serverStarted = true;
     const port = resolvePort(config.port);
     if (config.endpoint) {
@@ -669,6 +770,7 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     const ui = registerAdminRoutes(app, {
       basePath: `/${endpointName}`,
       ui: uiEnabled,
+      access,
       plannedMethodResponseCodes,
       plannedMethodExampleNames,
       getState,
@@ -676,6 +778,8 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
       resetScenarios,
       setSpecEnabled,
       reload,
+      checkLive,
+      pullLatest,
       getRequestLog
     });
 
@@ -721,6 +825,8 @@ export function createRamlizer(options: RamlizerOptions = {}): RamlizerInstance 
     resetScenarios,
     setSpecEnabled,
     reload,
+    checkLive,
+    pullLatest,
     getRequestLog
   };
 }
